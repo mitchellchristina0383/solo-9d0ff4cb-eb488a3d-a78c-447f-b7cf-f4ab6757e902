@@ -15,6 +15,7 @@ left untouched.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import uuid
@@ -187,6 +188,17 @@ class ReleaseManager:
             files.extend(manifest.get("layers", []))
         with job.lock:
             job.progress["files_total"] = len(files)
+
+        # Test/demo only: while the file named by VERIFY_GATE exists, the
+        # job whose tag matches VERIFY_GATE_TAG (or every job when the tag
+        # is unset) blocks inside the verification phase. This gives an
+        # operator time to move that tag from another process.
+        gate = os.environ.get("VERIFY_GATE")
+        gate_tag = os.environ.get("VERIFY_GATE_TAG")
+        if gate and os.path.exists(gate) and (not gate_tag or gate_tag == job.tag):
+            while os.path.exists(gate):
+                time.sleep(0.1)
+
         for index, fdesc in enumerate(files):
             with job.lock:
                 job.progress.update(

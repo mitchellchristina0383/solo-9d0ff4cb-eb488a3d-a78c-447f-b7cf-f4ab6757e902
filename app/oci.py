@@ -7,10 +7,21 @@ Only the subset of the OCI Image spec that the release page needs:
 * write new blobs atomically (content addressed, hence idempotent)
 * move a tag in ``index.json`` atomically, guarded by an optimistic check
   on the digest that was current when the operator picked the manifests
+
+The tag move takes an exclusive ``flock`` on ``.index.lock`` inside the
+layout, so several release processes sharing one volume serialize their
+commits: the index is re-read inside the lock, the optimistic digest check
+runs against the freshest content, and temp-file + rename + directory
+fsync makes each replacement crash-safe. A process that dies while
+committing keeps the previous ``index.json`` intact and the kernel releases
+its flock automatically.
 """
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -20,6 +31,13 @@ import threading
 LAYOUT_VERSION = "1.0.0"
 REF_NAME_ANNOTATION = "org.opencontainers.image.ref.name"
 REVISION_ANNOTATION = "org.opencontainers.image.revision"
+
+# Hidden advisory lock serializing index.json commits *across processes*.
+# The in-process threading lock alone cannot protect two release processes
+# sharing one OCI volume.
+INDEX_LOCK_NAME = ".index.lock"
+# Temp indexes left by a committer that died between write and rename.
+INDEX_TMP_GLOB = ".index.json.tmp-*"
 
 MT_OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 MT_OCI_INDEX = "application/vnd.oci.image.index.v1+json"
@@ -104,7 +122,51 @@ class OciLayout:
         self.path = os.fspath(path)
         if not os.path.isfile(os.path.join(self.path, "index.json")):
             raise OciError(f"not an OCI layout (index.json missing): {self.path}")
+        # In-process serialization (threads inside one release process).
         self._index_lock = threading.RLock()
+        # Cross-process serialization (several release processes on one
+        # shared volume). The handle is opened lazily so read-only layouts
+        # and unit-test setups without a writable directory keep working.
+        self._lock_path = os.path.join(self.path, INDEX_LOCK_NAME)
+        self._lock_fh = None
+
+    def _fsync_dir(self) -> None:
+        """Best-effort directory fsync so a rename survives power loss."""
+        try:
+            fd = os.open(self.path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            # Some filesystems (overlay/network mounts) reject dir fsync;
+            # the atomic rename alone already guarantees a complete index.
+            pass
+
+    @contextlib.contextmanager
+    def _index_commit_lock(self):
+        """Exclusive index commit lock, across threads *and* processes.
+
+        Threads in this process queue on the re-entrant threading lock first;
+        then an advisory ``flock`` serializes against every other process
+        using the same volume. Stale ``index.json`` temp files left by a
+        crashed committer are removed while we own the lock. If a process
+        dies here, the kernel releases the flock automatically, so no
+        permanent lockout is possible.
+        """
+        with self._index_lock:
+            if self._lock_fh is None:
+                self._lock_fh = open(self._lock_path, "a+b")
+            fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                for stale in glob.glob(os.path.join(self.path, INDEX_TMP_GLOB)):
+                    try:
+                        os.unlink(stale)
+                    except FileNotFoundError:
+                        pass
+                yield
+            finally:
+                fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
 
     # ------------------------------------------------------------------
     # blobs
@@ -177,6 +239,7 @@ class OciLayout:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        self._fsync_dir()
         return digest
 
     # ------------------------------------------------------------------
@@ -188,7 +251,11 @@ class OciLayout:
             return json.load(fh)
 
     def write_index(self, index: dict) -> None:
-        """Atomically replace index.json (temp file + rename)."""
+        """Atomically replace index.json (temp file + rename + dir fsync).
+
+        Callers must hold :meth:`_index_commit_lock`; the atomic rename
+        guarantees readers never see a half-written index.
+        """
         data = canonical_json(index)
         tmp = os.path.join(self.path, f".index.json.tmp-{os.getpid()}-{threading.get_ident()}")
         with open(tmp, "wb") as fh:
@@ -196,6 +263,7 @@ class OciLayout:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, os.path.join(self.path, "index.json"))
+        self._fsync_dir()
 
     def tags(self) -> dict:
         """Map of ref name -> descriptor for every tagged index entry."""
@@ -226,8 +294,14 @@ class OciLayout:
         selected the manifests (``None`` means "the tag must not exist").
         Raises :class:`TagConflictError` if the tag moved in the meantime;
         index.json is left untouched in that case.
+
+        The whole read-modify-write runs under a cross-process exclusive
+        lock (``.index.lock``), so two release processes sharing this
+        volume cannot overwrite each other's index commits: updates for
+        other tags made by another process are preserved, and a tag moved
+        by another process makes the stale job fail with a conflict.
         """
-        with self._index_lock:
+        with self._index_commit_lock():
             index = self.read_index()
             current = None
             kept = []

@@ -1,8 +1,23 @@
 services:
-  release-page:
+  release-page-a:
     build: .
     ports:
       - "8000:8000"
+    environment:
+      PROCESS_NAME: "发布页 A（进程 1）"
+      # 小块放大验层耗时，便于手工交错操作；不影响正确性
+      CHUNK_SIZE: "65536"
+    volumes:
+      - oci-data:/data
+    restart: unless-stopped
+
+  release-page-b:
+    build: .
+    ports:
+      - "8001:8000"
+    environment:
+      PROCESS_NAME: "发布页 B（进程 2）"
+      CHUNK_SIZE: "65536"
     volumes:
       - oci-data:/data
     restart: unless-stopped

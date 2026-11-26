@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 
 from flask import Flask, jsonify, render_template, request
 
@@ -16,17 +17,22 @@ from .oci import (
 from .releases import ReleaseManager
 
 
-def create_app(layout_path, chunk_size=DEFAULT_CHUNK_SIZE, pre_commit_hook=None):
+def create_app(layout_path, chunk_size=DEFAULT_CHUNK_SIZE, pre_commit_hook=None,
+               process_name=None):
     app = Flask(__name__)
     layout = OciLayout(layout_path)
     manager = ReleaseManager(layout, chunk_size=chunk_size,
                              pre_commit_hook=pre_commit_hook)
     app.extensions["oci_layout"] = layout
     app.extensions["release_manager"] = manager
+    app.extensions["process_name"] = process_name or os.environ.get("PROCESS_NAME")
 
     @app.get("/")
     def index_page():
-        return render_template("index.html")
+        return render_template(
+            "index.html",
+            process_name=app.extensions["process_name"],
+        )
 
     @app.get("/api/overview")
     def overview():
@@ -170,8 +176,20 @@ def main(argv=None):
     parser.add_argument("--layout", required=True, help="OCI Image Layout 目录")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--chunk-size", type=int, default=None,
+                        help="分块校验的块大小（字节），默认取环境变量 "
+                             "CHUNK_SIZE，再否则用内置 1 MiB")
+    parser.add_argument("--process-name", default=None,
+                        help="页面标题中展示的进程名（默认环境变量 "
+                             "PROCESS_NAME），用于区分共用一卷的两个发布页")
     args = parser.parse_args(argv)
-    app = create_app(args.layout)
+    chunk_size = args.chunk_size
+    if chunk_size is None and os.environ.get("CHUNK_SIZE"):
+        chunk_size = int(os.environ["CHUNK_SIZE"])
+    if chunk_size is None:
+        chunk_size = DEFAULT_CHUNK_SIZE
+    app = create_app(args.layout, chunk_size=chunk_size,
+                     process_name=args.process_name)
     app.run(host=args.host, port=args.port, threaded=True)
 
 
